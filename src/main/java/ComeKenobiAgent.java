@@ -69,6 +69,7 @@ public class ComeKenobiAgent {
     private final HttpClient httpClient = HttpClient.newHttpClient();
     private final String supabaseUrl;
     private final String supabaseKey;
+    private final boolean isPaperMode;
 
     public static void main(String[] args) throws Exception {
         loadEnv();
@@ -103,6 +104,7 @@ public class ComeKenobiAgent {
 
     public ComeKenobiAgent() {
         bossLog.log("Agent initializing…");
+        this.isPaperMode = resolveIsPaperMode();
         this.client = buildClient();
         this.supabaseUrl = getConfig("SUPABASE_URL");
         this.supabaseKey = getConfig("SUPABASE_ANON_KEY");
@@ -113,6 +115,23 @@ public class ComeKenobiAgent {
         logAccountSnapshot();
     }
 
+    // Decides PAPER vs LIVE. Checked in this order:
+    //   1. TRADING_MODE env var, if set — "PAPER" or "LIVE". Explicit and
+    //      unambiguous, this is the one to flip for day-to-day switching.
+    //   2. Otherwise, inferred from ALPACA_BASE_URL like before (unchanged
+    //      behavior for anyone who was already relying on that).
+    //   3. Defaults to PAPER (safe) if neither is set.
+    private boolean resolveIsPaperMode() {
+        String tradingMode = getConfig("TRADING_MODE");
+        if (!isBlank(tradingMode)) {
+            boolean live = tradingMode.trim().equalsIgnoreCase("LIVE");
+            bossLog.log("🔧 TRADING_MODE=" + tradingMode.trim().toUpperCase() + " — explicit override in effect.");
+            return !live;
+        }
+        String baseUrl = getConfig("ALPACA_BASE_URL");
+        return baseUrl == null || baseUrl.isEmpty() || baseUrl.contains("paper");
+    }
+
     private static boolean isBlank(String s) {
         return s == null || s.isEmpty();
     }
@@ -120,18 +139,14 @@ public class ComeKenobiAgent {
     private AlpacaClient buildClient() {
         String apiKey = getConfig("ALPACA_API_KEY");
         String secretKey = getConfig("ALPACA_SECRET_KEY");
-        String baseUrl = getConfig("ALPACA_BASE_URL");
 
-        // Kept your existing .env variable names so you don't have to change
-        // your .env file — just decide PAPER vs PRODUCTION from it.
-        boolean isPaper = baseUrl == null || baseUrl.isEmpty() || baseUrl.contains("paper");
-        TradingApiEnvironment env = isPaper ? TradingApiEnvironment.PAPER : TradingApiEnvironment.PRODUCTION;
+        TradingApiEnvironment env = isPaperMode ? TradingApiEnvironment.PAPER : TradingApiEnvironment.PRODUCTION;
 
-        if (!isPaper) {
+        if (!isPaperMode) {
             bossLog.log("⚠️  LIVE trading environment selected — real money will move. "
-                + "Double-check ALPACA_BASE_URL in your .env is really what you want.");
+                + "Double-check TRADING_MODE / ALPACA_BASE_URL are really what you want.");
         } else {
-            bossLog.log("📄 Paper trading environment selected.");
+            bossLog.log("📄 Paper trading environment selected — practice mode, no real money moves.");
         }
 
         AlpacaCredentials credentials = new AlpacaCredentials(apiKey, secretKey);
@@ -152,11 +167,29 @@ public class ComeKenobiAgent {
     }
 
     private void startAutoTrade() throws InterruptedException {
-        bossLog.log("⏰ Auto-trade will run once per hour.");
-        scheduler.scheduleAtFixedRate(this::tick, 0, 1, TimeUnit.DAYS);
+        if (isPaperMode) {
+            int intervalMinutes = getIntConfig("PAPER_INTERVAL_MINUTES", 15);
+            bossLog.log("⏰ PAPER mode — auto-trade will run every " + intervalMinutes
+                + " minute(s), so you can practice throughout the day. Set PAPER_INTERVAL_MINUTES to change this.");
+            scheduler.scheduleAtFixedRate(this::tick, 0, intervalMinutes, TimeUnit.MINUTES);
+        } else {
+            bossLog.log("⏰ LIVE mode — auto-trade will run once per day.");
+            scheduler.scheduleAtFixedRate(this::tick, 0, 1, TimeUnit.DAYS);
+        }
         // Block the main thread on the scheduler itself instead of a manual
         // sleep loop.
         scheduler.awaitTermination(Long.MAX_VALUE, TimeUnit.DAYS);
+    }
+
+    // Reads an integer config value, falling back to `fallback` if unset or unparsable.
+    private static int getIntConfig(String key, int fallback) {
+        String raw = getConfig(key);
+        if (isBlank(raw)) return fallback;
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     private void tick() {
@@ -172,6 +205,11 @@ public class ComeKenobiAgent {
     }
 
     private boolean canTrade() {
+        if (isPaperMode) {
+            // No real money at risk in paper mode — skip the daily/5-day
+            // limiter so practice mode can actually fire repeatedly.
+            return true;
+        }
         List<Long> recentTradeDays = fetchRecentTradeDays();
         if (recentTradeDays == null) {
             // Couldn't verify history from Supabase — block rather than risk
@@ -280,7 +318,8 @@ public class ComeKenobiAgent {
             var order = ordersApi.postOrder(request);
             bossLog.log("✅ Order submitted — id=" + order.getId() + " status=" + order.getStatus());
 
-recordTrade(String.valueOf(order.getId()), String.valueOf(order.getStatus()));            logAccountSnapshot(); // real numbers, not a fake increment
+            recordTrade(String.valueOf(order.getId()), String.valueOf(order.getStatus()));
+            logAccountSnapshot(); // real numbers, not a fake increment
 
         } catch (Exception e) {
             bossLog.log("❌ Trade failed: " + e.getMessage());
