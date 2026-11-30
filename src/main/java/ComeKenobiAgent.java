@@ -17,6 +17,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
 import markets.alpaca.client.AlpacaClient;
 import markets.alpaca.client.AlpacaCredentials;
 import markets.alpaca.client.TradingApiEnvironment;
@@ -268,6 +271,7 @@ public class ComeKenobiAgent {
                 + "\"side\":\"buy\","
                 + "\"notional\":" + NOTIONAL_PER_TRADE + ","
                 + "\"status\":\"" + status + "\","
+                + "\"mode\":\"" + (isPaperMode ? "PAPER" : "LIVE") + "\","
                 + "\"order_id\":\"" + orderId + "\"}";
 
             HttpRequest request = HttpRequest.newBuilder()
@@ -293,14 +297,27 @@ public class ComeKenobiAgent {
 
     private void executeTrade() {
         try {
+            // Fetch the asset as raw JSON instead of the generated `Assets` model.
+            // The model deserializes `attributes` into a closed enum, so whenever
+            // Alpaca adds a new attribute value (e.g. "has_options_extended_hours")
+            // the SDK throws "Unexpected value" and every trade fails. We only
+            // need two booleans, so read just those and ignore everything else.
             AssetsApi assets = new AssetsApi(client.newTradingClient());
-            var spy = assets.getV2AssetsSymbolOrAssetId(SYMBOL);
+            JsonObject spy;
+            try (okhttp3.Response response = assets.getV2AssetsSymbolOrAssetIdCall(SYMBOL, null).execute()) {
+                String body = response.body() == null ? "" : response.body().string();
+                if (!response.isSuccessful()) {
+                    bossLog.log("❌ Asset lookup for " + SYMBOL + " failed: HTTP " + response.code() + " " + body);
+                    return;
+                }
+                spy = JsonParser.parseString(body).getAsJsonObject();
+            }
 
-            if (spy.getTradable() == null || !spy.getTradable()) {
+            if (!jsonBool(spy, "tradable")) {
                 bossLog.log("❌ " + SYMBOL + " is not tradable right now — skipping.");
                 return;
             }
-            if (spy.getFractionable() == null || !spy.getFractionable()) {
+            if (!jsonBool(spy, "fractionable")) {
                 bossLog.log("❌ " + SYMBOL + " doesn't support notional/fractional orders — "
                     + "can't place a $" + NOTIONAL_PER_TRADE + " order this way.");
                 return;
@@ -325,6 +342,10 @@ public class ComeKenobiAgent {
             bossLog.log("❌ Trade failed: " + e.getMessage());
             guardianLog.log("Trade error: " + e.getMessage());
         }
+    }
+
+    private static boolean jsonBool(JsonObject o, String field) {
+        return o.has(field) && !o.get(field).isJsonNull() && o.get(field).getAsBoolean();
     }
 
     class AuditTrail {
